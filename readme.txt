@@ -7,3 +7,9 @@ cross compile
 -------------
 KERNEL=kernel8
 make -j16 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- Image modules dtbs
+
+
+camera power regulator
+----------------------
+camera is powered on by gpio pin 40(CAM_GPIO1)
+
