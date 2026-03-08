@@ -8,20 +8,74 @@
 #define CHIP_ID_REG_H 0x300A
 #define CHIP_ID_REG_L 0x300B
 
+#define OV5647_DEFAULT_WIDTH        640
+#define OV5647_DEFAULT_HEIGHT       480
+#define OV5647_DEFAULT_MBUS_CODE    MEDIA_BUS_FMT_SBGGR10_1X10
+
 static int debug_mode = 0;
 
 struct ov5647_device {
     struct i2c_client *client;
     struct regulator *avdd;
     struct v4l2_subdev sd;
+    struct v4l2_mbus_framefmt fmt;
+    struct media_pad pad;
 };
+
+static int ov5647_get_fmt(struct v4l2_subdev *sd,
+                          struct v4l2_subdev_state *sd_state,
+                          struct v4l2_subdev_format *format)
+{
+    struct ov5647_device *sensor = container_of(sd, struct ov5647_device, sd);
+    format->format = sensor->fmt;
+    return 0;
+}
+
+static int ov5647_set_fmt(struct v4l2_subdev *sd,
+                          struct v4l2_subdev_state *sd_state,
+                          struct v4l2_subdev_format *format)
+{
+    struct ov5647_device *sensor = container_of(sd, struct ov5647_device, sd);
+    if (format->which == V4L2_SUBDEV_FORMAT_ACTIVE)
+        sensor->fmt = format->format;
+    format->format = sensor->fmt;
+    return 0;
+}
+
+static int ov5647_enum_frame_size(struct v4l2_subdev *sd,
+                                  struct v4l2_subdev_state *sd_state,
+                                  struct v4l2_subdev_frame_size_enum *fse)
+{
+    // If the user asks for index 0, give them our default size
+    if (fse->index > 0)
+        return -EINVAL;
+
+    // We only support this specific code for now
+    if (fse->code != MEDIA_BUS_FMT_SBGGR10_1X10)
+        return -EINVAL;
+
+    fse->min_width = 640;
+    fse->max_width = 640;
+    fse->min_height = 480;
+    fse->max_height = 480;
+
+    return 0;
+}
 
 static const struct v4l2_subdev_core_ops ov5647_core_ops = {
     // We can add .s_power or .log_status later
 };
 
+
+static const struct v4l2_subdev_pad_ops ov5647_pad_ops = {
+    .get_fmt        = ov5647_get_fmt,
+    .set_fmt        = ov5647_set_fmt,
+    .enum_frame_size = ov5647_enum_frame_size,
+};
+
 static const struct v4l2_subdev_ops ov5647_subdev_ops = {
     .core = &ov5647_core_ops,
+    .pad  = &ov5647_pad_ops,
 };
 
 static int ov5647_i2c_read(struct i2c_client *client, u16 reg, u8 *val)
@@ -105,9 +159,6 @@ static int my_camera_probe(struct i2c_client *client)
         dev_err(&client->dev, "Failed to enable regulator\n");
         return ret;
     }
-    
-    v4l2_i2c_subdev_init(&sensor->sd, client, &ov5647_subdev_ops);
-    sensor->sd.flags |= V4L2_SUBDEV_FL_HAS_DEVNODE;
 
     ret = ov5647_i2c_read(client, CHIP_ID_REG_L, &reg_val);
     if(ret){
@@ -122,16 +173,65 @@ static int my_camera_probe(struct i2c_client *client)
         return ret;
     }
     
+    /* Set default format */
+    sensor->fmt.width      = OV5647_DEFAULT_WIDTH;
+    sensor->fmt.height     = OV5647_DEFAULT_HEIGHT;
+    sensor->fmt.code       = OV5647_DEFAULT_MBUS_CODE;
+    sensor->fmt.field      = V4L2_FIELD_NONE;
+    sensor->fmt.colorspace = V4L2_COLORSPACE_SRGB;
+    
+    v4l2_i2c_subdev_init(&sensor->sd, client, &ov5647_subdev_ops);
+    sensor->sd.flags |= V4L2_SUBDEV_FL_HAS_DEVNODE;
+    
+    
+    
+    // Tell the media controller this is a camera sensor
+    sensor->sd.entity.function = MEDIA_ENT_F_CAM_SENSOR;
+
+    // Mark pad 0 as a SOURCE (data flows out toward Unicam)
+    sensor->pad.flags = MEDIA_PAD_FL_SOURCE;
+
+    // Register the entity with 1 pad
+    ret = media_entity_pads_init(&sensor->sd.entity, 1, &sensor->pad);
+    if (ret) {
+        dev_err(&client->dev, "Failed to init media entity: %d\n", ret);
+        goto err_regulator;
+    }
+    
+    
+    
+    /*
+    * Tells the v4l2 async framework: "I am ready, come claim me."
+    *
+    * Unicam has an async notifier watching for a subdev matching the
+    * 'ovti,ov5647' DT node on its CSI-2 endpoint. When that match
+    * fires, Unicam's .bound() callback runs and Unicam calls
+    * v4l2_device_register_subdev() on our sd, pulling it into its
+    * own v4l2_device.
+    */
+    ret = v4l2_async_register_subdev(&sensor->sd);
+    if (ret) {
+        dev_err(&client->dev, "Failed to async register subdev: %d\n", ret);
+        return ret;
+    }
+    
     i2c_set_clientdata(client, sensor);
 
     dev_info(&client->dev, "chip id H read: 0x%02x.\n", reg_val);
     dev_info(&client->dev, "Camera driver probed successfully.\n");
     return 0;
+
+err_regulator:
+    regulator_disable(sensor->avdd);
+    return ret;
+
 }
 
 static void my_camera_remove(struct i2c_client *client)
 {
     struct ov5647_device *sensor = i2c_get_clientdata(client);
+    v4l2_async_unregister_subdev(&sensor->sd);
+    media_entity_cleanup(&sensor->sd.entity);
     if (sensor->avdd)
         regulator_disable(sensor->avdd);
     dev_info(&client->dev, "Goodbye World! Camera driver removed.\n");
